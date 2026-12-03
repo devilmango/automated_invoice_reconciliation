@@ -116,7 +116,7 @@ class AccountingPeriodCloseRecord(CompanyScoped, Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     period_start: Mapped[date] = mapped_column(Date, index=True)
     period_end: Mapped[date] = mapped_column(Date, index=True)
-    status: Mapped[str] = mapped_column(String(16), default="LOCKED", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="LOCKED")
     signed_off_by: Mapped[str] = mapped_column(String(255))
     signed_off_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     signoff_note: Mapped[str] = mapped_column(String(2000))
@@ -132,6 +132,148 @@ class AccountingPeriodCloseEventRecord(CompanyScoped, Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     close_id: Mapped[str] = mapped_column(ForeignKey("accounting_period_closes.id"), index=True)
     event_type: Mapped[str] = mapped_column(String(24), index=True)
+    actor: Mapped[str] = mapped_column(String(255))
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AccountingPeriodCloseConfigRecord(CompanyScoped, Base):
+    __tablename__ = "accounting_period_close_config"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tasks: Mapped[list] = mapped_column(JSON, default=list)
+    signoff_stages: Mapped[list] = mapped_column(JSON, default=list)
+    updated_by: Mapped[str] = mapped_column(String(255))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AccountingPeriodClosePackageRecord(CompanyScoped, Base):
+    __tablename__ = "accounting_period_close_packages"
+    __table_args__ = (Index("uq_accounting_period_close_package", "company_id", "period_start", "period_end", unique=True),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    period_start: Mapped[date] = mapped_column(Date, index=True)
+    period_end: Mapped[date] = mapped_column(Date, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="OPEN", index=True)
+    tasks_snapshot: Mapped[list] = mapped_column(JSON, default=list)
+    signoff_stages_snapshot: Mapped[list] = mapped_column(JSON, default=list)
+    evidence: Mapped[list] = mapped_column(JSON, default=list)
+    signoffs: Mapped[list] = mapped_column(JSON, default=list)
+    report_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AccountingPeriodClosePackageEventRecord(CompanyScoped, Base):
+    __tablename__ = "accounting_period_close_package_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    package_id: Mapped[str] = mapped_column(ForeignKey("accounting_period_close_packages.id"), index=True)
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
+    actor: Mapped[str] = mapped_column(String(255))
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SupplierStatementBatchRecord(CompanyScoped, Base):
+    __tablename__ = "supplier_statement_batches"
+    __table_args__ = (Index("ix_supplier_statement_company_vendor_date", "company_id", "vendor_key", "statement_date"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    vendor: Mapped[str] = mapped_column(String(255))
+    vendor_key: Mapped[str] = mapped_column(String(255), index=True)
+    statement_date: Mapped[date] = mapped_column(Date, index=True)
+    currency: Mapped[str] = mapped_column(String(3))
+    opening_balance: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    closing_balance: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    source_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="IMPORTED", index=True)
+    imported_by: Mapped[str] = mapped_column(String(255))
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SupplierStatementLineRecord(CompanyScoped, Base):
+    __tablename__ = "supplier_statement_lines"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(ForeignKey("supplier_statement_batches.id"), index=True)
+    line_number: Mapped[int] = mapped_column(Integer)
+    line_type: Mapped[str] = mapped_column(String(16), index=True)
+    transaction_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    invoice_number: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    currency: Mapped[str] = mapped_column(String(3))
+    reconciliation_status: Mapped[str] = mapped_column(String(32), default="PENDING", index=True)
+    matched_match_id: Mapped[str | None] = mapped_column(ForeignKey("matches.id"), nullable=True, index=True)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class SupplierStatementEventRecord(CompanyScoped, Base):
+    __tablename__ = "supplier_statement_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(ForeignKey("supplier_statement_batches.id"), index=True)
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
+    actor: Mapped[str] = mapped_column(String(255))
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class InvoiceDisputeRecord(CompanyScoped, Base):
+    __tablename__ = "invoice_disputes"
+    __table_args__ = (Index("uq_invoice_dispute_per_match", "company_id", "match_id", unique=True),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    match_id: Mapped[str] = mapped_column(ForeignKey("matches.id"), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="OPEN", index=True)
+    reason: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(String(2000))
+    opened_by: Mapped[str] = mapped_column(String(255))
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    resolved_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+
+
+class InvoiceDisputeEventRecord(CompanyScoped, Base):
+    __tablename__ = "invoice_dispute_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    dispute_id: Mapped[str] = mapped_column(ForeignKey("invoice_disputes.id"), index=True)
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
+    actor: Mapped[str] = mapped_column(String(255))
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PaymentRunRecord(CompanyScoped, Base):
+    __tablename__ = "payment_runs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    payment_date: Mapped[date] = mapped_column(Date, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT", index=True)
+    created_by: Mapped[str] = mapped_column(String(255))
+    approved_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    export_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PaymentRunLineRecord(CompanyScoped, Base):
+    __tablename__ = "payment_run_lines"
+    __table_args__ = (Index("uq_payment_run_match", "company_id", "run_id", "match_id", unique=True),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("payment_runs.id"), index=True)
+    match_id: Mapped[str] = mapped_column(ForeignKey("matches.id"), index=True)
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    currency: Mapped[str] = mapped_column(String(3))
+    outstanding_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    discount_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), default=0)
+    proposed_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4))
+    hold_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PaymentRunEventRecord(CompanyScoped, Base):
+    __tablename__ = "payment_run_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("payment_runs.id"), index=True)
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
     actor: Mapped[str] = mapped_column(String(255))
     details: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

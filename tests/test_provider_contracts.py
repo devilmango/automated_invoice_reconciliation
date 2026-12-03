@@ -9,10 +9,15 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import select
+from typer.testing import CliRunner
 
 from invoice_match.adapters.quickbooks import QuickBooksAPIError, QuickBooksOnlineAdapter, _TOKEN_URL as QBO_TOKEN_URL
 from invoice_match.adapters.xero import XeroAPIError, XeroAdapter, _TOKEN_URL as XERO_TOKEN_URL
 from invoice_match.database import QuickBooksCredentialRecord, SessionLocal, XeroCredentialRecord
+from invoice_match.provider_contract import (
+    compare_contract_baseline, contract_fingerprint, update_contract_baseline,
+)
+from invoice_match.cli import app as cli_app
 
 FIXTURES = Path(__file__).parent / "fixtures" / "providers"
 
@@ -146,3 +151,31 @@ def test_provider_contract_exposes_rate_limit_and_retry_after(provider, clear_da
     assert raised.value.status == 429
     assert raised.value.retry_after == "30"
     assert "429" in str(raised.value)
+
+
+@pytest.mark.parametrize("provider,fixture_name", [
+    ("quickbooks", "company-info.json"), ("xero", "organisation.json"),
+])
+def test_sandbox_contract_schema_fingerprint_detects_provider_shape_drift(provider, fixture_name, tmp_path):
+    payload = fixture(provider, fixture_name)
+    current = contract_fingerprint(provider, payload, api_version="fixture-v1")
+    assert current["compatible"] is True
+    assert len(current["contract_version"]) == 16
+    baseline_path = tmp_path / "provider-contracts.json"
+    assert compare_contract_baseline(current, baseline_path)["baseline_status"] == "MISSING"
+    update_contract_baseline(current, baseline_path)
+    assert compare_contract_baseline(current, baseline_path)["drift"] is False
+
+    changed = json.loads(json.dumps(payload))
+    root = changed["CompanyInfo"] if provider == "quickbooks" else changed["Organisations"][0]
+    root["NewProviderField"] = "schema-only"
+    changed_contract = contract_fingerprint(provider, changed)
+    assert compare_contract_baseline(changed_contract, baseline_path)["drift"] is True
+    changed_api_version = contract_fingerprint(provider, payload, api_version="fixture-v2")
+    assert compare_contract_baseline(changed_api_version, baseline_path)["drift"] is True
+
+
+def test_provider_contract_cli_refuses_live_access_without_sandbox_confirmation():
+    result = CliRunner().invoke(cli_app, ["provider-contract", "quickbooks"])
+    assert result.exit_code == 2
+    assert "Refusing live provider access" in result.output

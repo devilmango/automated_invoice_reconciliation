@@ -11,8 +11,10 @@ from .database import (
     CreditApplicationOutboxRecord,
     CreditNoteApplicationRecord,
     ExceptionRecord,
+    InvoiceDisputeRecord,
     MatchRecord,
     MasterDataSyncRunRecord,
+    SupplierStatementBatchRecord,
 )
 
 
@@ -87,11 +89,29 @@ def build_period_close_report(session: Session, period_start: date, period_end: 
         "status": run.status, "started_at": run.started_at.isoformat(), "error": run.error}
         for run in provider_syncs]
 
+    unresolved_disputes = []
+    for dispute, match in session.execute(select(InvoiceDisputeRecord, MatchRecord).join(
+            MatchRecord, MatchRecord.id == InvoiceDisputeRecord.match_id).where(
+                InvoiceDisputeRecord.status == "OPEN",
+                InvoiceDisputeRecord.match_id.in_(scoped_matches.keys() or {"__none__"}),
+            )).all():
+        unresolved_disputes.append({"dispute_id": dispute.id, "match_id": match.id,
+            "invoice_number": match.invoice_number, "vendor": match.vendor,
+            "reason": dispute.reason, "description": dispute.description})
+
+    unresolved_statements = session.scalars(select(SupplierStatementBatchRecord).where(
+        SupplierStatementBatchRecord.statement_date >= period_start,
+        SupplierStatementBatchRecord.statement_date <= period_end,
+        SupplierStatementBatchRecord.status != "RECONCILED",
+    ).order_by(SupplierStatementBatchRecord.statement_date)).all()
+
     blockers = {
         "open_exceptions": len(exceptions),
         "pending_ap_exports": len(pending_ap_exports),
         "pending_credit_syncs": len(pending_credit_syncs),
         "failed_or_running_provider_syncs": len(unresolved_provider_syncs),
+        "open_invoice_disputes": len(unresolved_disputes),
+        "unreconciled_supplier_statements": len(unresolved_statements),
     }
     return {
         "period": {"start_date": period_start.isoformat(), "end_date": period_end.isoformat()},
@@ -103,6 +123,10 @@ def build_period_close_report(session: Session, period_start: date, period_end: 
         "pending_ap_exports": pending_ap_exports,
         "pending_credit_syncs": pending_credit_syncs,
         "unresolved_provider_syncs": unresolved_provider_syncs,
+        "open_invoice_disputes": unresolved_disputes,
+        "unreconciled_supplier_statements": [{"batch_id": row.id, "vendor": row.vendor,
+            "statement_date": row.statement_date.isoformat(), "status": row.status,
+            "summary": row.summary} for row in unresolved_statements],
     }
 
 

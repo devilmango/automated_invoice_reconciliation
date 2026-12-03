@@ -121,6 +121,58 @@ def procurement_sync(
         raise typer.Exit(code=1)
 
 
+@app.command("provider-contract")
+def provider_contract(
+    provider: str = typer.Argument(..., help="quickbooks or xero"),
+    company_id: str = typer.Option("default", help="Configured company connection to inspect."),
+    sandbox: bool = typer.Option(False, "--sandbox", help="Confirm this is an isolated sandbox/test tenant."),
+    sandbox_tenant_id: str | None = typer.Option(None, envvar="XERO_SANDBOX_TENANT_ID",
+        help="Expected Xero demo/sandbox tenant ID; required for Xero."),
+    baseline_file: Path = typer.Option(Path("provider-contract-baselines.json"),
+        help="JSON file holding accepted provider response schema fingerprints."),
+    update_baseline: bool = typer.Option(False, help="Save this observed schema as the accepted baseline."),
+):
+    """Probe an explicit QuickBooks/Xero sandbox and detect response-schema drift."""
+    from .adapters.factory import create_adapter
+    from .provider_contract import compare_contract_baseline, contract_fingerprint, update_contract_baseline
+
+    provider = provider.casefold()
+    if provider not in {"quickbooks", "xero"}:
+        typer.echo("Provider must be quickbooks or xero", err=True)
+        raise typer.Exit(code=2)
+    if not sandbox:
+        typer.echo("Refusing live provider access. Pass --sandbox to confirm an isolated test tenant.", err=True)
+        raise typer.Exit(code=2)
+    try:
+        adapter = create_adapter(provider, company_id=company_id)
+        if provider == "quickbooks":
+            from .adapters.quickbooks import _SANDBOX_API
+            if adapter.base_url != _SANDBOX_API:
+                raise ValueError("QuickBooks connection is configured for production, not sandbox")
+            payload = adapter._request("GET", f"companyinfo/{adapter.realm_id}")
+            api_version = adapter.minor_version or "provider-default"
+        else:
+            if not sandbox_tenant_id or adapter.tenant_id != sandbox_tenant_id:
+                raise ValueError("XERO_SANDBOX_TENANT_ID must exactly match the configured sandbox tenant")
+            payload = adapter._api("Organisation")
+            api_version = "2.0"
+        current = contract_fingerprint(provider, payload, api_version=api_version)
+        if not current["compatible"]:
+            raise ValueError(f"Provider response omitted required fields: {current['missing_required_paths']}")
+        baseline = compare_contract_baseline(current, baseline_file)
+        result = {**current, **baseline}
+        if update_baseline:
+            update_contract_baseline(current, baseline_file)
+            result["baseline_status"] = "UPDATED"
+            result["drift"] = False
+        typer.echo(json.dumps(result, indent=2))
+        if result["drift"]:
+            raise typer.Exit(code=2)
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("capture-inbox")
 def capture_inbox(
     directory: Path | None = typer.Option(None, envvar="INVOICE_MATCH_CAPTURE_INBOX_DIRECTORY",

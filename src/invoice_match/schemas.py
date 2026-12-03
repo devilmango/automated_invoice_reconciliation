@@ -67,6 +67,9 @@ class SupplierInvoice(StrictModel):
     number: str | None = None
     vendor: str | None = None
     invoice_date: date | None = None
+    due_date: date | None = None
+    early_payment_discount_rate: Decimal = Field(default=Decimal(0), ge=0, le=1)
+    early_payment_discount_due_date: date | None = None
     document_type: Literal["INVOICE", "CREDIT_NOTE"] = "INVOICE"
     credit_note_for: str | None = None
     currency: str = Field(default="USD", min_length=3, max_length=3)
@@ -187,6 +190,103 @@ class AccountingPeriodCloseRequest(StrictModel):
 
 class AccountingPeriodReopenRequest(StrictModel):
     note: str = Field(min_length=1, max_length=2000)
+
+
+class PeriodCloseTaskTemplate(StrictModel):
+    key: str = Field(min_length=1, max_length=80, pattern=r"^[a-z0-9_-]+$")
+    name: str = Field(min_length=1, max_length=160)
+    required: bool = True
+
+
+class PeriodCloseSignoffStage(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+    role: Literal["approver", "admin"]
+
+
+class PeriodCloseConfigurationUpdate(StrictModel):
+    tasks: list[PeriodCloseTaskTemplate] = Field(default_factory=list, max_length=50)
+    signoff_stages: list[PeriodCloseSignoffStage] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def unique_keys(self):
+        keys = [task.key for task in self.tasks]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Close task keys must be unique")
+        stage_names = [stage.name.casefold() for stage in self.signoff_stages]
+        if len(stage_names) != len(set(stage_names)):
+            raise ValueError("Close sign-off stage names must be unique")
+        if (self.tasks or self.signoff_stages) and not self.signoff_stages:
+            raise ValueError("At least one staged sign-off is required when close tasks are configured")
+        return self
+
+
+class PeriodClosePackageRequest(StrictModel):
+    period_start: date
+    period_end: date
+
+    @model_validator(mode="after")
+    def valid_range(self):
+        if self.period_end < self.period_start or (self.period_end - self.period_start).days > 366:
+            raise ValueError("Choose an ordered period no longer than 367 days")
+        return self
+
+
+class PeriodCloseTaskEvidence(StrictModel):
+    completed: bool
+    evidence: list[dict] = Field(default_factory=list, max_length=100)
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class SupplierStatementLine(StrictModel):
+    line_type: Literal["INVOICE", "CREDIT", "PAYMENT"]
+    transaction_date: date | None = None
+    invoice_number: str | None = Field(default=None, max_length=160)
+    reference: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=1000)
+    amount: Decimal = Field(max_digits=18, decimal_places=4)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+
+
+class SupplierStatementImportRequest(StrictModel):
+    vendor: str = Field(min_length=1, max_length=255)
+    statement_date: date
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+    opening_balance: Decimal | None = Field(default=None, max_digits=18, decimal_places=4)
+    closing_balance: Decimal | None = Field(default=None, max_digits=18, decimal_places=4)
+    source_filename: str | None = Field(default=None, max_length=255)
+    lines: list[SupplierStatementLine] = Field(min_length=1, max_length=10000)
+
+    @model_validator(mode="after")
+    def normalize_fields(self):
+        self.currency = self.currency.upper()
+        for line in self.lines:
+            if line.currency:
+                line.currency = line.currency.upper()
+            elif not line.currency:
+                line.currency = self.currency
+            if line.currency != self.currency:
+                raise ValueError("Statement lines must use the statement currency")
+        return self
+
+
+class InvoiceDisputeCreate(StrictModel):
+    reason: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=2000)
+
+
+class InvoiceDisputeResolve(StrictModel):
+    resolution: str = Field(min_length=1, max_length=2000)
+
+
+class PaymentRunCreate(StrictModel):
+    payment_date: date
+    invoice_match_ids: list[str] | None = Field(default=None, max_length=10000)
+
+    @model_validator(mode="after")
+    def unique_invoice_ids(self):
+        if self.invoice_match_ids is not None and len(set(self.invoice_match_ids)) != len(self.invoice_match_ids):
+            raise ValueError("Invoice match IDs must be unique")
+        return self
 
 
 class RuleVersionResult(StrictModel):

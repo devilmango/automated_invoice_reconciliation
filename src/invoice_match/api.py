@@ -59,6 +59,17 @@ from .database import (
     CreditApplicationOutboxRecord,
     BankStatementBatchRecord,
     BankAccountConfigurationRecord,
+    AccountingPeriodCloseConfigRecord,
+    AccountingPeriodClosePackageRecord,
+    AccountingPeriodClosePackageEventRecord,
+    SupplierStatementBatchRecord,
+    SupplierStatementLineRecord,
+    SupplierStatementEventRecord,
+    InvoiceDisputeRecord,
+    InvoiceDisputeEventRecord,
+    PaymentRunRecord,
+    PaymentRunLineRecord,
+    PaymentRunEventRecord,
 )
 from .document_capture import extract_document
 from .integration_auth import require_integration
@@ -113,6 +124,13 @@ from .schemas import (
     AdminAlertRouteUpsert,
     AccountingPeriodCloseRequest,
     AccountingPeriodReopenRequest,
+    PeriodCloseConfigurationUpdate,
+    PeriodClosePackageRequest,
+    PeriodCloseTaskEvidence,
+    SupplierStatementImportRequest,
+    InvoiceDisputeCreate,
+    InvoiceDisputeResolve,
+    PaymentRunCreate,
 )
 from .accounting_connections import (check_payload_mappings, decrypt_configuration,
                                      encrypt_configuration, mapping_field, public_connection,
@@ -124,6 +142,11 @@ from .bank_statement import parse_statement
 from .credit_sync import retry_credit_application, sync_credit_applications as _sync_credit_applications
 from .audit_export_retention import current_retention, cleanup_expired_audit_exports
 from .period_close import build_period_close_report, locked_period_for_date, match_accounting_date
+from .finance_ops import (
+    aging_summary, allocated_payment, applied_credit, invoice_amount, invoice_document,
+    invoice_due_date, normalized as finance_normalized, outstanding_amount,
+    parse_statement_csv, payment_run_totals, reconcile_statement_batch,
+)
 
 app = FastAPI(
     title="invoice-match",
@@ -1307,6 +1330,12 @@ def sign_off_accounting_period_close(
     body: AccountingPeriodCloseRequest,
     session: Session = Depends(get_session), admin: Principal = Depends(require_admin),
 ):
+    configured_close = session.scalar(select(AccountingPeriodCloseConfigRecord).limit(1))
+    if configured_close and (configured_close.tasks or configured_close.signoff_stages):
+        raise HTTPException(status_code=409, detail={
+            "code": "PERIOD_CLOSE_PACKAGE_REQUIRED",
+            "message": "Configured close tasks and staged approvals must be completed through a period close package.",
+        })
     active_overlap = session.scalar(select(AccountingPeriodCloseRecord).where(
         AccountingPeriodCloseRecord.status == "LOCKED",
         AccountingPeriodCloseRecord.period_start <= body.period_end,
@@ -4154,3 +4183,649 @@ def match_audit(
         details=event.details,
         created_at=_timestamp(event.created_at),
     ) for event in events]
+
+
+# Supplier statement reconciliation, period close packages, payment runs, and aging.
+def _statement_result(session: Session, batch: SupplierStatementBatchRecord, *, include_lines: bool = True) -> dict:
+    lines = session.scalars(select(SupplierStatementLineRecord).where(
+        SupplierStatementLineRecord.batch_id == batch.id).order_by(SupplierStatementLineRecord.line_number)).all()
+    result = {"id": batch.id, "vendor": batch.vendor, "statement_date": batch.statement_date.isoformat(),
+        "currency": batch.currency, "opening_balance": str(batch.opening_balance) if batch.opening_balance is not None else None,
+        "closing_balance": str(batch.closing_balance) if batch.closing_balance is not None else None,
+        "source_filename": batch.source_filename, "status": batch.status, "imported_by": batch.imported_by,
+        "created_at": _timestamp(batch.created_at), "summary": batch.summary}
+    if include_lines:
+        result["lines"] = [{"id": line.id, "line_number": line.line_number, "line_type": line.line_type,
+            "transaction_date": line.transaction_date.isoformat() if line.transaction_date else None,
+            "invoice_number": line.invoice_number, "reference": line.reference, "description": line.description,
+            "amount": str(line.amount), "currency": line.currency,
+            "reconciliation_status": line.reconciliation_status, "matched_match_id": line.matched_match_id,
+            "details": line.details} for line in lines]
+        events = session.scalars(select(SupplierStatementEventRecord).where(
+            SupplierStatementEventRecord.batch_id == batch.id).order_by(
+                SupplierStatementEventRecord.created_at)).all()
+        result["history"] = [{"event_type": event.event_type, "actor": event.actor,
+            "created_at": _timestamp(event.created_at), "details": event.details} for event in events]
+    return result
+
+
+def _import_supplier_statement(session: Session, body: SupplierStatementImportRequest, actor: str) -> dict:
+    vendor_key = finance_normalized(canonical_vendor(body.vendor, load_vendor_profiles()))
+    batch = SupplierStatementBatchRecord(id=str(uuid4()), vendor=body.vendor, vendor_key=vendor_key,
+        statement_date=body.statement_date, currency=body.currency,
+        opening_balance=body.opening_balance, closing_balance=body.closing_balance,
+        source_filename=body.source_filename, imported_by=actor, summary={})
+    session.add(batch)
+    session.flush()
+    for number, line in enumerate(body.lines, start=1):
+        session.add(SupplierStatementLineRecord(id=str(uuid4()), batch_id=batch.id, line_number=number,
+            line_type=line.line_type, transaction_date=line.transaction_date,
+            invoice_number=line.invoice_number, reference=line.reference, description=line.description,
+            amount=line.amount, currency=line.currency or body.currency,
+            reconciliation_status="PENDING", details={}))
+    session.flush()
+    summary = reconcile_statement_batch(session, batch)
+    session.add(SupplierStatementEventRecord(id=str(uuid4()), batch_id=batch.id,
+        event_type="STATEMENT_IMPORTED_AND_RECONCILED", actor=actor,
+        details={"line_count": len(body.lines), "status": batch.status, "summary": summary}))
+    session.commit()
+    session.refresh(batch)
+    return _statement_result(session, batch)
+
+
+@app.post("/admin/supplier-statements/import", status_code=201)
+def import_supplier_statement(body: SupplierStatementImportRequest,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    return _import_supplier_statement(session, body, admin.name)
+
+
+@app.post("/admin/supplier-statements/import-csv", status_code=201)
+async def import_supplier_statement_csv(
+    request: Request, vendor: str = Query(min_length=1, max_length=255),
+    statement_date: date = Query(), currency: str = Query(default="USD", min_length=3, max_length=3),
+    opening_balance: Decimal | None = Query(default=None), closing_balance: Decimal | None = Query(default=None),
+    source_filename: str | None = Query(default=None, max_length=255),
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin),
+):
+    content = (await request.body()).decode("utf-8-sig")
+    try:
+        parsed = parse_statement_csv(content)
+        body = SupplierStatementImportRequest.model_validate({"vendor": vendor, "statement_date": statement_date,
+            "currency": currency, "opening_balance": opening_balance, "closing_balance": closing_balance,
+            "source_filename": source_filename or request.headers.get("X-Filename"), **parsed})
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid supplier statement CSV: {exc}") from exc
+    return _import_supplier_statement(session, body, admin.name)
+
+
+@app.get("/admin/supplier-statements")
+def list_supplier_statements(limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    rows = session.scalars(select(SupplierStatementBatchRecord).order_by(
+        SupplierStatementBatchRecord.statement_date.desc()).limit(limit)).all()
+    return [_statement_result(session, row, include_lines=False) for row in rows]
+
+
+@app.get("/admin/supplier-statements/{batch_id}")
+def get_supplier_statement(batch_id: str,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    batch = session.scalar(select(SupplierStatementBatchRecord).where(SupplierStatementBatchRecord.id == batch_id))
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Supplier statement not found")
+    return _statement_result(session, batch)
+
+
+@app.post("/admin/supplier-statements/{batch_id}/reconcile")
+def reconcile_supplier_statement(batch_id: str,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    batch = session.scalar(select(SupplierStatementBatchRecord).where(SupplierStatementBatchRecord.id == batch_id))
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Supplier statement not found")
+    summary = reconcile_statement_batch(session, batch)
+    session.add(SupplierStatementEventRecord(id=str(uuid4()), batch_id=batch.id,
+        event_type="STATEMENT_RECONCILED", actor=admin.name, details={"summary": summary, "status": batch.status}))
+    session.commit()
+    return _statement_result(session, batch)
+
+
+@app.get("/admin/period-close-configuration")
+def get_period_close_configuration(session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    config = session.scalar(select(AccountingPeriodCloseConfigRecord).limit(1))
+    return {"tasks": config.tasks if config else [], "signoff_stages": config.signoff_stages if config else [],
+            "updated_by": config.updated_by if config else None,
+            "updated_at": _timestamp(config.updated_at) if config else None}
+
+
+@app.put("/admin/period-close-configuration")
+def update_period_close_configuration(body: PeriodCloseConfigurationUpdate,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    config = session.scalar(select(AccountingPeriodCloseConfigRecord).limit(1))
+    if config is None:
+        config = AccountingPeriodCloseConfigRecord(id=str(uuid4()), tasks=[], signoff_stages=[], updated_by=admin.name)
+        session.add(config)
+    config.tasks = [item.model_dump() for item in body.tasks]
+    config.signoff_stages = [item.model_dump() for item in body.signoff_stages]
+    config.updated_by, config.updated_at = admin.name, datetime.now(timezone.utc)
+    session.commit()
+    return {"tasks": config.tasks, "signoff_stages": config.signoff_stages,
+            "updated_by": config.updated_by, "updated_at": _timestamp(config.updated_at)}
+
+
+def _close_package_result(package: AccountingPeriodClosePackageRecord, *, events: list | None = None) -> dict:
+    result = {"id": package.id, "period_start": package.period_start.isoformat(),
+        "period_end": package.period_end.isoformat(), "status": package.status,
+        "tasks": package.tasks_snapshot, "signoff_stages": package.signoff_stages_snapshot,
+        "evidence": package.evidence, "signoffs": package.signoffs,
+        "report_snapshot": package.report_snapshot, "created_by": package.created_by,
+        "created_at": _timestamp(package.created_at), "closed_at": _timestamp(package.closed_at)}
+    if events is not None:
+        result["history"] = events
+    return result
+
+
+@app.post("/admin/period-close-packages", status_code=201)
+def create_period_close_package(body: PeriodClosePackageRequest,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    prior = session.scalar(select(AccountingPeriodClosePackageRecord).where(
+        AccountingPeriodClosePackageRecord.period_start == body.period_start,
+        AccountingPeriodClosePackageRecord.period_end == body.period_end))
+    if prior:
+        raise HTTPException(status_code=409, detail={"code": "PERIOD_CLOSE_PACKAGE_EXISTS", "package_id": prior.id})
+    locked = session.scalar(select(AccountingPeriodCloseRecord).where(
+        AccountingPeriodCloseRecord.status == "LOCKED", AccountingPeriodCloseRecord.period_start <= body.period_end,
+        AccountingPeriodCloseRecord.period_end >= body.period_start))
+    if locked:
+        raise HTTPException(status_code=409, detail={"code": "ACCOUNTING_PERIOD_OVERLAP", "period_close_id": locked.id})
+    config = session.scalar(select(AccountingPeriodCloseConfigRecord).limit(1))
+    package = AccountingPeriodClosePackageRecord(id=str(uuid4()), period_start=body.period_start,
+        period_end=body.period_end, status="OPEN", tasks_snapshot=list(config.tasks or []) if config else [],
+        signoff_stages_snapshot=list(config.signoff_stages or []) if config else [], evidence=[], signoffs=[],
+        report_snapshot=build_period_close_report(session, body.period_start, body.period_end), created_by=admin.name)
+    session.add(package)
+    session.flush()
+    session.add(AccountingPeriodClosePackageEventRecord(id=str(uuid4()), package_id=package.id,
+        event_type="PACKAGE_CREATED", actor=admin.name,
+        details={"period_start": body.period_start.isoformat(), "period_end": body.period_end.isoformat(),
+                 "task_count": len(package.tasks_snapshot), "signoff_stage_count": len(package.signoff_stages_snapshot)}))
+    session.commit()
+    return _close_package_result(package)
+
+
+@app.get("/admin/period-close-packages")
+def list_period_close_packages(limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    rows = session.scalars(select(AccountingPeriodClosePackageRecord).order_by(
+        AccountingPeriodClosePackageRecord.created_at.desc()).limit(limit)).all()
+    return [_close_package_result(item) for item in rows]
+
+
+@app.get("/admin/period-close-packages/{package_id}")
+def get_period_close_package(package_id: str,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    package = session.scalar(select(AccountingPeriodClosePackageRecord).where(
+        AccountingPeriodClosePackageRecord.id == package_id))
+    if package is None:
+        raise HTTPException(status_code=404, detail="Period close package not found")
+    events = session.scalars(select(AccountingPeriodClosePackageEventRecord).where(
+        AccountingPeriodClosePackageEventRecord.package_id == package.id).order_by(
+            AccountingPeriodClosePackageEventRecord.created_at)).all()
+    return _close_package_result(package, events=[{"event_type": event.event_type, "actor": event.actor,
+        "created_at": _timestamp(event.created_at), "details": event.details} for event in events])
+
+
+@app.put("/admin/period-close-packages/{package_id}/tasks/{task_key}")
+def update_period_close_package_task(package_id: str, task_key: str, body: PeriodCloseTaskEvidence,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    package = session.scalar(select(AccountingPeriodClosePackageRecord).where(
+        AccountingPeriodClosePackageRecord.id == package_id))
+    if package is None:
+        raise HTTPException(status_code=404, detail="Period close package not found")
+    if package.status != "OPEN":
+        raise HTTPException(status_code=409, detail="Only open period close packages can be changed")
+    task = next((item for item in package.tasks_snapshot if item["key"] == task_key), None)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Close task not found in this package")
+    evidence = []
+    for row in body.evidence:
+        if not isinstance(row, dict) or not row.get("label") or not row.get("reference"):
+            raise HTTPException(status_code=422, detail="Each evidence entry requires a label and reference")
+        evidence.append({"label": str(row["label"])[:160], "reference": str(row["reference"])[:1000],
+                         "notes": str(row.get("notes") or "")[:1000]})
+    if body.completed and task.get("required", True) and not evidence:
+        raise HTTPException(status_code=422, detail="Required close tasks need at least one evidence reference")
+    item = {"task_key": task_key, "name": task["name"], "completed": body.completed,
+            "evidence": evidence, "note": body.note, "updated_by": admin.name,
+            "updated_at": datetime.now(timezone.utc).isoformat()}
+    package.evidence = [row for row in package.evidence if row.get("task_key") != task_key] + [item]
+    session.add(AccountingPeriodClosePackageEventRecord(id=str(uuid4()), package_id=package.id,
+        event_type="TASK_UPDATED", actor=admin.name, details=item))
+    session.commit()
+    return {"task": item, "package_id": package.id}
+
+
+def _package_snapshot(session: Session, package: AccountingPeriodClosePackageRecord) -> dict:
+    start = datetime.combine(package.period_start, time.min, tzinfo=timezone.utc)
+    end = datetime.combine(package.period_end + timedelta(days=1), time.min, tzinfo=timezone.utc)
+    statement_batches = session.scalars(select(SupplierStatementBatchRecord).where(
+        SupplierStatementBatchRecord.statement_date >= package.period_start,
+        SupplierStatementBatchRecord.statement_date <= package.period_end)).all()
+    for statement in statement_batches:
+        reconcile_statement_batch(session, statement)
+    report = build_period_close_report(session, package.period_start, package.period_end)
+    matches = session.scalars(select(MatchRecord).where(MatchRecord.created_at >= start, MatchRecord.created_at < end)).all()
+    approval_events = session.scalars(select(AuditEvent).where(
+        AuditEvent.event_type.in_(("EXCEPTION_APPROVED", "EXCEPTION_REJECTED")),
+        AuditEvent.created_at >= start, AuditEvent.created_at < end)).all()
+    disputes = session.scalars(select(InvoiceDisputeRecord).where(
+        InvoiceDisputeRecord.opened_at >= start, InvoiceDisputeRecord.opened_at < end)).all()
+    payment_runs = session.scalars(select(PaymentRunRecord).where(
+        PaymentRunRecord.payment_date >= package.period_start,
+        PaymentRunRecord.payment_date <= package.period_end)).all()
+    reconciliation_events = session.execute(select(PaymentReconciliationEventRecord,
+        RemittancePaymentRecord).join(RemittancePaymentRecord,
+        RemittancePaymentRecord.id == PaymentReconciliationEventRecord.payment_id).where(
+            PaymentReconciliationEventRecord.created_at >= start,
+            PaymentReconciliationEventRecord.created_at < end).order_by(
+                PaymentReconciliationEventRecord.created_at)).all()
+    report["supplier_statement_reconciliations"] = [{"batch_id": row.id, "vendor": row.vendor,
+        "statement_date": row.statement_date.isoformat(), "status": row.status, "summary": row.summary}
+        for row in statement_batches]
+    report["approval_events"] = [{"event_type": row.event_type, "actor": row.actor,
+        "created_at": _timestamp(row.created_at), "match_id": row.match_id, "details": row.details}
+        for row in approval_events]
+    report["invoice_disputes"] = [{"id": row.id, "match_id": row.match_id, "status": row.status,
+        "reason": row.reason, "resolution": row.resolution} for row in disputes]
+    report["payment_runs"] = [{"id": row.id, "status": row.status, "payment_date": row.payment_date.isoformat(),
+        "created_by": row.created_by, "approved_by": row.approved_by} for row in payment_runs]
+    report["payment_reconciliation_events"] = [{"event_type": event.event_type, "actor": event.actor,
+        "created_at": _timestamp(event.created_at), "payment_id": payment.id, "vendor": payment.vendor,
+        "amount": str(payment.amount), "currency": payment.currency, "details": event.details}
+        for event, payment in reconciliation_events]
+    report["match_count"] = len(matches)
+    report["close_tasks"] = package.evidence
+    report["staged_signoffs"] = package.signoffs
+    return report
+
+
+@app.post("/admin/period-close-packages/{package_id}/signoffs")
+def approve_period_close_package(package_id: str,
+    session: Session = Depends(get_session), approver: Principal = Depends(require_approver)):
+    package = session.scalar(select(AccountingPeriodClosePackageRecord).where(
+        AccountingPeriodClosePackageRecord.id == package_id))
+    if package is None:
+        raise HTTPException(status_code=404, detail="Period close package not found")
+    if package.status != "OPEN":
+        raise HTTPException(status_code=409, detail="Period close package is not open")
+    stages = package.signoff_stages_snapshot
+    if not stages:
+        raise HTTPException(status_code=409, detail="Configure at least one sign-off stage before creating the package")
+    completed_keys = {row.get("task_key") for row in package.evidence if row.get("completed")}
+    incomplete = [task["key"] for task in package.tasks_snapshot
+                  if task.get("required", True) and task["key"] not in completed_keys]
+    if incomplete:
+        raise HTTPException(status_code=409, detail={"code": "CLOSE_TASKS_INCOMPLETE", "task_keys": incomplete})
+    index = len(package.signoffs)
+    if index >= len(stages):
+        raise HTTPException(status_code=409, detail="All close sign-off stages are already complete")
+    stage = stages[index]
+    if stage["role"] not in approver.roles:
+        raise HTTPException(status_code=403, detail=f"This sign-off stage requires the {stage['role']} role")
+    if any(row["actor"] == approver.name for row in package.signoffs):
+        raise HTTPException(status_code=403, detail="Each close sign-off stage requires a different person")
+    report = _package_snapshot(session, package)
+    if index == len(stages) - 1 and not report["ready_to_close"]:
+        raise HTTPException(status_code=409, detail={"code": "PERIOD_CLOSE_BLOCKED", "report": report})
+    now = datetime.now(timezone.utc)
+    signoff = {"stage": stage["name"], "role": stage["role"], "actor": approver.name,
+               "signed_at": now.isoformat()}
+    package.signoffs = [*package.signoffs, signoff]
+    event_type = "CLOSE_STAGE_SIGNED"
+    if index == len(stages) - 1:
+        report = _package_snapshot(session, package)
+        overlap = session.scalar(select(AccountingPeriodCloseRecord).where(
+            AccountingPeriodCloseRecord.status == "LOCKED",
+            AccountingPeriodCloseRecord.period_start <= package.period_end,
+            AccountingPeriodCloseRecord.period_end >= package.period_start))
+        if overlap:
+            raise HTTPException(status_code=409, detail={"code": "ACCOUNTING_PERIOD_OVERLAP", "period_close_id": overlap.id})
+        close = AccountingPeriodCloseRecord(id=str(uuid4()), period_start=package.period_start,
+            period_end=package.period_end, status="LOCKED", signed_off_by=approver.name,
+            signed_off_at=now, signoff_note=f"Signed off through close package {package.id}",
+            report_snapshot={**report, "package_id": package.id}, created_at=now)
+        session.add(close)
+        package.status, package.closed_at, package.report_snapshot = "CLOSED", now, close.report_snapshot
+        event_type = "PACKAGE_CLOSED_AND_PERIOD_LOCKED"
+        session.add(AccountingPeriodCloseEventRecord(id=str(uuid4()), close_id=close.id,
+            event_type="PERIOD_PACKAGE_LOCKED", actor=approver.name, created_at=now,
+            details={"package_id": package.id, "staged_signoffs": package.signoffs,
+                     "report_snapshot": close.report_snapshot}))
+    else:
+        package.report_snapshot = report
+    session.add(AccountingPeriodClosePackageEventRecord(id=str(uuid4()), package_id=package.id,
+        event_type=event_type, actor=approver.name, details={**signoff, "report_snapshot": report}))
+    session.commit()
+    return _close_package_result(package)
+
+
+@app.get("/reviewer/reports/invoice-aging")
+def invoice_aging_report(as_of: date | None = None, net_days: int = Query(default=30, ge=0, le=365),
+    session: Session = Depends(get_session), reviewer: Principal = Depends(require_reviewer)):
+    return aging_summary(session, as_of or datetime.now(timezone.utc).date(), net_days)
+
+
+@app.get("/reviewer/invoices/{match_id}/dispute")
+def get_invoice_dispute(match_id: str, session: Session = Depends(get_session),
+    reviewer: Principal = Depends(require_reviewer)):
+    match = session.scalar(select(MatchRecord).where(MatchRecord.id == match_id))
+    if match is None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    dispute = session.scalar(select(InvoiceDisputeRecord).where(InvoiceDisputeRecord.match_id == match_id))
+    if dispute is None:
+        raise HTTPException(status_code=404, detail="Invoice has no dispute record")
+    events = session.scalars(select(InvoiceDisputeEventRecord).where(
+        InvoiceDisputeEventRecord.dispute_id == dispute.id).order_by(InvoiceDisputeEventRecord.created_at)).all()
+    return {"id": dispute.id, "match_id": match_id, "invoice_number": match.invoice_number,
+        "vendor": match.vendor, "status": dispute.status, "reason": dispute.reason,
+        "description": dispute.description, "opened_by": dispute.opened_by,
+        "opened_at": _timestamp(dispute.opened_at), "resolved_by": dispute.resolved_by,
+        "resolved_at": _timestamp(dispute.resolved_at), "resolution": dispute.resolution,
+        "history": [{"event_type": event.event_type, "actor": event.actor,
+            "created_at": _timestamp(event.created_at), "details": event.details} for event in events]}
+
+
+@app.post("/reviewer/invoices/{match_id}/dispute", status_code=201)
+def open_invoice_dispute(match_id: str, body: InvoiceDisputeCreate,
+    session: Session = Depends(get_session), approver: Principal = Depends(require_approver)):
+    match = session.scalar(select(MatchRecord).where(MatchRecord.id == match_id))
+    if match is None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if invoice_document(match).get("document_type", "INVOICE") != "INVOICE":
+        raise HTTPException(status_code=409, detail="Only supplier invoices can be disputed")
+    existing = session.scalar(select(InvoiceDisputeRecord).where(InvoiceDisputeRecord.match_id == match_id))
+    if existing and existing.status == "OPEN":
+        raise HTTPException(status_code=409, detail="Invoice already has an open dispute")
+    now = datetime.now(timezone.utc)
+    if existing:
+        existing.status, existing.reason, existing.description = "OPEN", body.reason, body.description
+        existing.opened_by, existing.opened_at = approver.name, now
+        existing.resolved_by, existing.resolved_at, existing.resolution = None, None, None
+        dispute = existing
+        event_type = "DISPUTE_REOPENED"
+    else:
+        dispute = InvoiceDisputeRecord(id=str(uuid4()), match_id=match_id, status="OPEN",
+            reason=body.reason, description=body.description, opened_by=approver.name, opened_at=now)
+        session.add(dispute)
+        event_type = "DISPUTE_OPENED"
+    session.flush()
+    session.add(InvoiceDisputeEventRecord(id=str(uuid4()), dispute_id=dispute.id,
+        event_type=event_type, actor=approver.name, details={"reason": body.reason, "description": body.description}))
+    session.add(AuditEvent(match_id=match_id, event_type=event_type, actor=approver.name,
+        details={"dispute_id": dispute.id, "reason": body.reason}))
+    session.commit()
+    return {"id": dispute.id, "match_id": match_id, "status": dispute.status,
+        "reason": dispute.reason, "description": dispute.description, "opened_by": dispute.opened_by,
+        "opened_at": _timestamp(dispute.opened_at)}
+
+
+@app.get("/reviewer/invoice-disputes")
+def list_invoice_disputes(status: str = Query(default="OPEN", pattern="^(OPEN|RESOLVED|ALL)$"),
+    limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_session), reviewer: Principal = Depends(require_reviewer)):
+    query = select(InvoiceDisputeRecord, MatchRecord).join(
+        MatchRecord, MatchRecord.id == InvoiceDisputeRecord.match_id)
+    if status != "ALL":
+        query = query.where(InvoiceDisputeRecord.status == status)
+    rows = session.execute(query.order_by(InvoiceDisputeRecord.opened_at.desc()).limit(limit)).all()
+    return [{"id": dispute.id, "match_id": match.id, "vendor": match.vendor,
+        "invoice_number": match.invoice_number, "status": dispute.status,
+        "reason": dispute.reason, "description": dispute.description,
+        "opened_by": dispute.opened_by, "opened_at": _timestamp(dispute.opened_at),
+        "resolved_by": dispute.resolved_by, "resolved_at": _timestamp(dispute.resolved_at),
+        "resolution": dispute.resolution} for dispute, match in rows]
+
+
+@app.post("/reviewer/invoice-disputes/{dispute_id}/resolve")
+def resolve_invoice_dispute(dispute_id: str, body: InvoiceDisputeResolve,
+    session: Session = Depends(get_session), approver: Principal = Depends(require_approver)):
+    dispute = session.scalar(select(InvoiceDisputeRecord).where(InvoiceDisputeRecord.id == dispute_id))
+    if dispute is None:
+        raise HTTPException(status_code=404, detail="Invoice dispute not found")
+    if dispute.status != "OPEN":
+        raise HTTPException(status_code=409, detail="Invoice dispute is already resolved")
+    now = datetime.now(timezone.utc)
+    dispute.status, dispute.resolved_by, dispute.resolved_at, dispute.resolution = "RESOLVED", approver.name, now, body.resolution
+    session.add(InvoiceDisputeEventRecord(id=str(uuid4()), dispute_id=dispute.id,
+        event_type="DISPUTE_RESOLVED", actor=approver.name, details={"resolution": body.resolution}))
+    session.add(AuditEvent(match_id=dispute.match_id, event_type="DISPUTE_RESOLVED", actor=approver.name,
+        details={"dispute_id": dispute.id, "resolution": body.resolution}))
+    session.commit()
+    return {"id": dispute.id, "status": dispute.status, "resolved_by": dispute.resolved_by,
+        "resolved_at": _timestamp(dispute.resolved_at), "resolution": dispute.resolution}
+
+
+@app.post("/admin/payment-runs", status_code=201)
+def create_payment_run(body: PaymentRunCreate,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    matches = session.scalars(select(MatchRecord).order_by(MatchRecord.vendor, MatchRecord.invoice_number)).all()
+    requested = set(body.invoice_match_ids or [])
+    if requested - {match.id for match in matches}:
+        raise HTTPException(status_code=404, detail={"code": "PAYMENT_RUN_INVOICE_NOT_FOUND",
+            "match_ids": sorted(requested - {match.id for match in matches})})
+    run = PaymentRunRecord(id=str(uuid4()), payment_date=body.payment_date, status="DRAFT", created_by=admin.name)
+    session.add(run)
+    session.flush()
+    for match in matches:
+        invoice = invoice_document(match)
+        if invoice.get("document_type", "INVOICE") != "INVOICE":
+            continue
+        due = invoice_due_date(match)
+        if due > body.payment_date and match.id not in requested:
+            continue
+        amount = outstanding_amount(session, match)
+        if amount <= Decimal("0.01"):
+            continue
+        outbox = session.get(APOutboxRecord, match.id)
+        currency = str(outbox.payload.get("currency") if outbox else invoice.get("currency", "USD")).upper()
+        hold = None
+        if match.approval_status not in {"APPROVED", "NOT_REQUIRED"}:
+            hold = "APPROVAL_REQUIRED"
+        elif match.status == "REJECTED":
+            hold = "INVOICE_REJECTED"
+        elif not outbox or outbox.state != "ACKNOWLEDGED":
+            hold = "AP_EXPORT_PENDING"
+        else:
+            dispute = session.scalar(select(InvoiceDisputeRecord).where(
+                InvoiceDisputeRecord.match_id == match.id, InvoiceDisputeRecord.status == "OPEN"))
+            if dispute:
+                hold = "OPEN_DISPUTE"
+        if due > body.payment_date:
+            hold = hold or "NOT_YET_DUE"
+        discount_rate = Decimal(str(invoice.get("early_payment_discount_rate") or 0))
+        discount_due = invoice.get("early_payment_discount_due_date")
+        try:
+            discount_date = date.fromisoformat(str(discount_due)[:10]) if discount_due else None
+        except ValueError:
+            discount_date = None
+        discount = (amount * discount_rate).quantize(Decimal("0.01")) if discount_date and body.payment_date <= discount_date else Decimal(0)
+        session.add(PaymentRunLineRecord(id=str(uuid4()), run_id=run.id, match_id=match.id,
+            due_date=due, currency=currency, outstanding_amount=amount, discount_amount=discount,
+            proposed_amount=amount - discount, hold_reason=hold))
+    session.flush()
+    totals = payment_run_totals(session, run.id)
+    session.add(PaymentRunEventRecord(id=str(uuid4()), run_id=run.id,
+        event_type="PAYMENT_RUN_PREPARED", actor=admin.name,
+        details={"payment_date": body.payment_date.isoformat(), "totals": totals}))
+    session.commit()
+    return _payment_run_response(session, run)
+
+
+def _payment_run_response(session: Session, run: PaymentRunRecord) -> dict:
+    lines = session.execute(select(PaymentRunLineRecord, MatchRecord).join(
+        MatchRecord, MatchRecord.id == PaymentRunLineRecord.match_id).where(
+            PaymentRunLineRecord.run_id == run.id).order_by(MatchRecord.vendor, MatchRecord.invoice_number)).all()
+    events = session.scalars(select(PaymentRunEventRecord).where(
+        PaymentRunEventRecord.run_id == run.id).order_by(PaymentRunEventRecord.created_at)).all()
+    return {"id": run.id, "payment_date": run.payment_date.isoformat(), "status": run.status,
+        "created_by": run.created_by, "approved_by": run.approved_by,
+        "approved_at": _timestamp(run.approved_at), "cash_requirements": payment_run_totals(session, run.id),
+        "export_sha256": run.export_sha256,
+        "history": [{"event_type": event.event_type, "actor": event.actor,
+            "created_at": _timestamp(event.created_at), "details": event.details} for event in events],
+        "lines": [{"match_id": line.match_id, "vendor": match.vendor, "invoice_number": match.invoice_number,
+            "due_date": line.due_date.isoformat() if line.due_date else None, "currency": line.currency,
+            "outstanding_amount": str(line.outstanding_amount), "discount_amount": str(line.discount_amount),
+            "proposed_amount": str(line.proposed_amount), "hold_reason": line.hold_reason}
+            for line, match in lines]}
+
+
+def _payment_run_approval_fingerprint(session: Session, run: PaymentRunRecord) -> str:
+    rows = session.execute(select(PaymentRunLineRecord, MatchRecord).join(
+        MatchRecord, MatchRecord.id == PaymentRunLineRecord.match_id).where(
+            PaymentRunLineRecord.run_id == run.id).order_by(PaymentRunLineRecord.match_id)).all()
+    state = []
+    def amount_key(value) -> str:
+        return format(Decimal(str(value)).quantize(Decimal("0.0001")), "f")
+
+    for line, match in rows:
+        invoice = invoice_document(match)
+        outbox = session.get(APOutboxRecord, match.id)
+        dispute_open = session.scalar(select(InvoiceDisputeRecord.id).where(
+            InvoiceDisputeRecord.match_id == match.id, InvoiceDisputeRecord.status == "OPEN")) is not None
+        state.append({"match_id": match.id, "approval_status": match.approval_status,
+            "match_status": match.status, "outbox_state": outbox.state if outbox else None,
+            "outstanding": amount_key(outstanding_amount(session, match)), "due_date": invoice_due_date(match).isoformat(),
+            "discount_rate": str(invoice.get("early_payment_discount_rate") or 0),
+            "discount_due_date": invoice.get("early_payment_discount_due_date"),
+            "dispute_open": dispute_open, "line_hold": line.hold_reason,
+            "line_amount": amount_key(line.proposed_amount),
+            "discount_amount": amount_key(line.discount_amount), "currency": line.currency})
+    return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@app.get("/admin/payment-runs")
+def list_payment_runs(limit: int = Query(default=100, ge=1, le=500),
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    return [_payment_run_response(session, row) for row in session.scalars(select(PaymentRunRecord).order_by(
+        PaymentRunRecord.created_at.desc()).limit(limit)).all()]
+
+
+@app.get("/admin/payment-runs/{run_id}")
+def get_payment_run(run_id: str,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    run = session.scalar(select(PaymentRunRecord).where(PaymentRunRecord.id == run_id))
+    if run is None:
+        raise HTTPException(status_code=404, detail="Payment run not found")
+    return _payment_run_response(session, run)
+
+
+@app.post("/admin/payment-runs/{run_id}/approve")
+def approve_payment_run(run_id: str,
+    session: Session = Depends(get_session), approver: Principal = Depends(require_approver)):
+    run = session.scalar(select(PaymentRunRecord).where(PaymentRunRecord.id == run_id))
+    if run is None:
+        raise HTTPException(status_code=404, detail="Payment run not found")
+    if run.status != "DRAFT":
+        raise HTTPException(status_code=409, detail="Only draft payment runs can be approved")
+    if run.created_by == approver.name:
+        raise HTTPException(status_code=403, detail="The payment run creator cannot approve it")
+    lines = session.scalars(select(PaymentRunLineRecord).where(PaymentRunLineRecord.run_id == run.id)).all()
+    for line in lines:
+        match = session.scalar(select(MatchRecord).where(MatchRecord.id == line.match_id))
+        if match is None:
+            line.hold_reason = "INVOICE_NOT_FOUND"
+            continue
+        invoice = invoice_document(match)
+        outbox = session.get(APOutboxRecord, match.id)
+        current_balance = outstanding_amount(session, match)
+        hold = None
+        if match.approval_status not in {"APPROVED", "NOT_REQUIRED"}:
+            hold = "APPROVAL_REQUIRED"
+        elif match.status == "REJECTED":
+            hold = "INVOICE_REJECTED"
+        elif not outbox or outbox.state != "ACKNOWLEDGED":
+            hold = "AP_EXPORT_PENDING"
+        elif current_balance <= Decimal("0.01"):
+            hold = "NO_OUTSTANDING_BALANCE"
+        elif abs(current_balance - Decimal(str(line.outstanding_amount))) > Decimal("0.01"):
+            hold = "PAYABLE_BALANCE_CHANGED"
+        else:
+            dispute = session.scalar(select(InvoiceDisputeRecord).where(
+                InvoiceDisputeRecord.match_id == match.id, InvoiceDisputeRecord.status == "OPEN"))
+            if dispute:
+                hold = "OPEN_DISPUTE"
+        due = invoice_due_date(match)
+        line.due_date = due
+        if due > run.payment_date:
+            hold = hold or "NOT_YET_DUE"
+        discount_rate = Decimal(str(invoice.get("early_payment_discount_rate") or 0))
+        discount_raw = invoice.get("early_payment_discount_due_date")
+        try:
+            discount_due = date.fromisoformat(str(discount_raw)[:10]) if discount_raw else None
+        except ValueError:
+            discount_due = None
+        discount = (current_balance * discount_rate).quantize(Decimal("0.01")) \
+            if discount_due and run.payment_date <= discount_due else Decimal(0)
+        line.outstanding_amount = current_balance
+        line.discount_amount = discount
+        line.proposed_amount = current_balance - discount
+        line.hold_reason = hold
+    eligible = session.scalar(select(func.count(PaymentRunLineRecord.id)).where(
+        PaymentRunLineRecord.run_id == run.id, PaymentRunLineRecord.hold_reason.is_(None))) or 0
+    if eligible == 0:
+        raise HTTPException(status_code=409, detail="Payment run has no eligible invoices")
+    now = datetime.now(timezone.utc)
+    run.status, run.approved_by, run.approved_at = "APPROVED", approver.name, now
+    approval_fingerprint = _payment_run_approval_fingerprint(session, run)
+    session.add(PaymentRunEventRecord(id=str(uuid4()), run_id=run.id,
+        event_type="PAYMENT_RUN_APPROVED", actor=approver.name,
+        details={"eligible_invoices": eligible, "cash_requirements": payment_run_totals(session, run.id),
+                 "approval_fingerprint": approval_fingerprint}))
+    session.commit()
+    return _payment_run_response(session, run)
+
+
+@app.get("/admin/payment-runs/{run_id}/export")
+def export_payment_run(run_id: str,
+    session: Session = Depends(get_session), admin: Principal = Depends(require_admin)):
+    run = session.scalar(select(PaymentRunRecord).where(PaymentRunRecord.id == run_id))
+    if run is None:
+        raise HTTPException(status_code=404, detail="Payment run not found")
+    if run.status not in {"APPROVED", "EXPORTED"}:
+        raise HTTPException(status_code=409, detail="Payment run must be approved before exporting")
+    if run.status == "APPROVED":
+        approval_event = session.scalar(select(PaymentRunEventRecord).where(
+            PaymentRunEventRecord.run_id == run.id,
+            PaymentRunEventRecord.event_type == "PAYMENT_RUN_APPROVED",
+        ).order_by(PaymentRunEventRecord.created_at.desc()))
+        live_fingerprint = _payment_run_approval_fingerprint(session, run)
+        if approval_event is None or approval_event.details.get("approval_fingerprint") != live_fingerprint:
+            prior_fingerprint = approval_event.details.get("approval_fingerprint") if approval_event else None
+            run.status, run.approved_by, run.approved_at = "DRAFT", None, None
+            session.add(PaymentRunEventRecord(id=str(uuid4()), run_id=run.id,
+                event_type="PAYMENT_RUN_APPROVAL_INVALIDATED", actor=admin.name,
+                details={"reason": "Payable, hold, or invoice approval state changed after approval",
+                         "prior_fingerprint": prior_fingerprint, "current_fingerprint": live_fingerprint}))
+            session.commit()
+            raise HTTPException(status_code=409, detail={"code": "PAYMENT_RUN_REAPPROVAL_REQUIRED",
+                "message": "Invoice balances or holds changed after approval. Review and approve the refreshed run again."})
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["vendor", "invoice_number", "payment_date", "currency", "amount", "discount", "reference"])
+    rows = session.execute(select(PaymentRunLineRecord, MatchRecord).join(
+        MatchRecord, MatchRecord.id == PaymentRunLineRecord.match_id).where(
+            PaymentRunLineRecord.run_id == run.id, PaymentRunLineRecord.hold_reason.is_(None)).order_by(
+                MatchRecord.vendor, MatchRecord.invoice_number)).all()
+    for line, match in rows:
+        writer.writerow([match.vendor, match.invoice_number, run.payment_date.isoformat(), line.currency,
+                         str(line.proposed_amount), str(line.discount_amount), match.po_number])
+    content = output.getvalue().encode("utf-8")
+    digest = hashlib.sha256(content).hexdigest()
+    if run.status != "EXPORTED":
+        run.status, run.export_sha256 = "EXPORTED", digest
+        session.add(PaymentRunEventRecord(id=str(uuid4()), run_id=run.id,
+            event_type="PAYMENT_FILE_EXPORTED", actor=admin.name,
+            details={"sha256": digest, "eligible_invoice_count": len(rows), "payment_initiated": False}))
+        session.commit()
+    return Response(content=content, media_type="text/csv", headers={
+        "Content-Disposition": f'attachment; filename="payment-run-{run.id}.csv"',
+        "X-Payment-Run-SHA256": digest, "X-Payment-Initiated": "false"})

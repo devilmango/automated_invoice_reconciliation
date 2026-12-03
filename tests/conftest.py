@@ -51,6 +51,17 @@ def apply_database_migrations():
 @pytest.fixture(autouse=True)
 def clear_database(apply_database_migrations):
     with engine.begin() as connection:
+        connection.exec_driver_sql("DELETE FROM payment_run_events")
+        connection.exec_driver_sql("DELETE FROM payment_run_lines")
+        connection.exec_driver_sql("DELETE FROM payment_runs")
+        connection.exec_driver_sql("DELETE FROM invoice_dispute_events")
+        connection.exec_driver_sql("DELETE FROM invoice_disputes")
+        connection.exec_driver_sql("DELETE FROM supplier_statement_events")
+        connection.exec_driver_sql("DELETE FROM supplier_statement_lines")
+        connection.exec_driver_sql("DELETE FROM supplier_statement_batches")
+        connection.exec_driver_sql("DELETE FROM accounting_period_close_package_events")
+        connection.exec_driver_sql("DELETE FROM accounting_period_close_packages")
+        connection.exec_driver_sql("DELETE FROM accounting_period_close_config")
         connection.exec_driver_sql("DELETE FROM accounting_period_close_events")
         connection.exec_driver_sql("DELETE FROM accounting_period_closes")
         connection.exec_driver_sql("DELETE FROM credit_application_outbox")

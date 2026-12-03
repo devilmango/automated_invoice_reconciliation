@@ -418,9 +418,23 @@ Admins can preview an inclusive invoice-date range before closing it. `GET /admi
 
 Once locked, new invoice matches and credit applications dated in that period return HTTP `423`. To record an authorized adjustment, use `POST /admin/period-closes/{close_id}/reopen` with a reason in `note`; reopening is retained in the close history, and a cleared range can be signed off again. Use `GET /admin/period-closes` to list close records and `GET /admin/period-closes/{close_id}` to inspect the original sign-off snapshot and full history. Close ranges are limited to 367 inclusive days.
 
+For a full close package, configure task templates and staged roles at `PUT /admin/period-close-configuration`. Create a package with `POST /admin/period-close-packages`, record each task and evidence reference at `PUT /admin/period-close-packages/{package_id}/tasks/{task_key}`, then collect ordered, distinct-person approvals with `POST /admin/period-close-packages/{package_id}/signoffs`. The final stage refreshes the period snapshot, checks exceptions, disputes, supplier statements, AP/credit syncs and provider sync status, then locks the date range. Inspect tasks, evidence, snapshot and append-only events at `GET /admin/period-close-packages/{package_id}`. Configure no tasks/stages to retain the lightweight single sign-off route.
+
+### Supplier statements, invoice aging, and disputes
+
+Import JSON statements at `POST /admin/supplier-statements/import`, or upload CSV bytes to `POST /admin/supplier-statements/import-csv` with `vendor`, `statement_date`, `currency`, and optional opening/closing balances as query parameters. CSV columns are `line_type` (`INVOICE`, `CREDIT`, `PAYMENT`), `amount`, and optional `transaction_date`, `invoice_number`, `reference`, `description`, and `currency`. Reconciliation compares vendor invoice/credit numbers and amounts to matched invoices and credit notes, checks statement payment lines against recorded remittances, and verifies the opening-to-closing balance movement. Missing invoices, unapplied credits, amount/currency mismatches, unrecorded payments, and statement balance differences remain visible on the batch detail route. Close package previews flag unreconciled statements.
+
+`GET /reviewer/reports/invoice-aging?as_of=YYYY-MM-DD&net_days=30` returns open invoice balances grouped by vendor and aging bucket, including disputes. Due dates can be passed as `invoice.due_date`; otherwise aging uses `invoice_date` (or match creation date) plus `net_days`. Approvers can open a dispute at `POST /reviewer/invoices/{match_id}/dispute` and resolve it at `POST /reviewer/invoice-disputes/{dispute_id}/resolve`; the history is retained, and open disputes hold payment-run lines and block close sign-off.
+
+### Payment run preparation
+
+Create a draft at `POST /admin/payment-runs` with a `payment_date` and optional invoice match IDs. The run reports cash requirements per currency, available early-payment discounts, and invoice holds for approval, export, dispute, due-date, or balance issues. Invoice requests may include `due_date`, `early_payment_discount_rate`, and `early_payment_discount_due_date`. A different approver must approve the run at `POST /admin/payment-runs/{run_id}/approve`; before approval, balances, disputes, approvals, due dates, and export state are rechecked. Download the approved payment CSV from `GET /admin/payment-runs/{run_id}/export`. This creates a payment instruction file only: it does not submit payments or contact a bank.
+
 ### Provider adapter contract tests
 
 The QuickBooks and Xero contract tests run offline with deterministic HTTP response fixtures in `tests/fixtures/providers/`. They exercise OAuth refresh and token rotation, one retry after an expired access token, preservation of provider idempotency keys across retries, and propagation of HTTP 429 status and `Retry-After`. No provider sandbox credentials are needed for the normal test suite. Run them with `pytest tests/test_provider_contracts.py`; the existing adapter suites also cover payload mapping and duplicate-safe exports.
+
+For an opt-in live sandbox probe, use `invoice-match provider-contract quickbooks --company-id <company> --sandbox` with a QuickBooks connection configured for its sandbox realm. For Xero, pass `--sandbox --sandbox-tenant-id <demo-tenant>` (or set `XERO_SANDBOX_TENANT_ID`) and ensure it matches the configured Xero demo tenant. The command calls the provider organization/company endpoint, validates required response fields, and computes a structure-only schema fingerprint that contains no response values. Save an initial baseline with `--update-baseline`; subsequent runs compare against it and exit with a drift status if the response shape changes. Normal CI never runs this command and requires no live credentials.
 
 Trend anomaly alerts are configured per provider with `PUT /admin/accounting-connections/{provider}/trend-alert-settings`. Choose a rolling `window_hours`, sync failure count, minimum-sampled average alert acknowledgement time, mapping revision count, and alert cooldown. The worker queues one webhook per anomaly type and cooldown window. Each notice includes the metric, threshold, window, and `trend_url` to the related provider/date range. Trend table rows include **Inspect** links to the underlying sync runs, alerts, or mapping revisions via `GET /admin/accounting-connections/trends/drilldown`.
 
@@ -617,6 +631,20 @@ XERO_TAX_TYPE_MAP={"STANDARD":"OUTPUT2"}
 | `GET` | `/admin/period-closes` | List accounting period close sign-offs (admin token required) |
 | `GET` | `/admin/period-closes/{close_id}` | Inspect close snapshot and sign-off/reopen event history (admin token required) |
 | `POST` | `/admin/period-closes/{close_id}/reopen` | Reopen a locked range with an audited reason (admin token required) |
+| `GET` / `PUT` | `/admin/period-close-configuration` | Configure required close tasks and staged approval roles (admin token required) |
+| `POST` / `GET` | `/admin/period-close-packages` | Create close packages and list package snapshots (admin token required) |
+| `GET` | `/admin/period-close-packages/{package_id}` | Inspect evidence, tasks, staged sign-offs, and close package events (admin token required) |
+| `PUT` | `/admin/period-close-packages/{package_id}/tasks/{task_key}` | Complete a close task with supporting evidence references (admin token required) |
+| `POST` | `/admin/period-close-packages/{package_id}/signoffs` | Record next distinct-person sign-off; final stage locks the period (approver token required) |
+| `POST` | `/admin/supplier-statements/import` / `/import-csv` | Import JSON or CSV supplier statement lines and reconcile against AP records (admin token required) |
+| `GET` | `/admin/supplier-statements` / `/{batch_id}` | List statement imports and inspect reconciliation results (admin token required) |
+| `GET` | `/reviewer/reports/invoice-aging` | Summarize outstanding balances by vendor and aging bucket (reviewer token required) |
+| `POST` | `/reviewer/invoices/{match_id}/dispute` | Open or reopen an invoice dispute with an audit history (approver token required) |
+| `GET` | `/reviewer/invoice-disputes?status=OPEN` | List invoice disputes (reviewer token required) |
+| `POST` | `/reviewer/invoice-disputes/{dispute_id}/resolve` | Resolve an invoice dispute with a reason (approver token required) |
+| `POST` / `GET` | `/admin/payment-runs` | Prepare a due-invoice payment run and inspect holds/cash totals (admin token required) |
+| `POST` | `/admin/payment-runs/{run_id}/approve` | Approve a payment run as a different approver (approver token required) |
+| `GET` | `/admin/payment-runs/{run_id}/export` | Download approved payment instructions as CSV; does not initiate payment (admin token required) |
 | `GET` | `/admin/alert-routes` | List company webhook routes by provider and severity (admin token required) |
 | `POST` | `/admin/alert-routes` | Add a provider/severity webhook route (admin token required) |
 | `PUT` / `DELETE` | `/admin/alert-routes/{route_id}` | Update or remove a webhook route (admin token required) |
@@ -880,7 +908,7 @@ pytest
 invoice-match --help
 ```
 
-The automated suite covers matching and financial calculations, cumulative partial invoices, PO revisions, units and credit notes, adapter retries and dead letters, QuickBooks/Xero contract behavior with offline fixtures, accounting period close controls, company data isolation, PDF/email capture and verification, idempotent submissions, CSV validation, approval workflows, and audit history.
+The automated suite covers matching and financial calculations, cumulative partial invoices, PO revisions, units and credit notes, supplier statement reconciliation, staged period close packages, payment run approvals, invoice aging and dispute history, adapter retries and dead letters, offline QuickBooks/Xero contract fingerprints, company data isolation, PDF/email capture and verification, idempotent submissions, CSV validation, and audit history.
 
 ## Security and scope
 
